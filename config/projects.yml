@@ -20,6 +20,16 @@ local_artifacts:
   enabled: true
   root: /tmp
 
+backup_inspection:
+  enabled: true
+  roots:
+    - /tmp
+    - /home/bee/Backups/bs22
+  max_archive_bytes: 536870912
+  max_decompressed_bytes: 2147483648
+  max_members: 100000
+  timeout_seconds: 30
+
 test_runner:
   enabled: true
   suites:

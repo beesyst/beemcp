@@ -104,7 +104,7 @@ Adjust the project paths in `config/projects.yml`, then start and verify the sta
 ./start.sh doctor
 ```
 
-A healthy installation reports **15 MCP tools**, contract **v7**, and active MCP and tunnel services.
+A healthy installation reports **16 MCP tools**, contract **v8**, and active MCP and tunnel services.
 
 > **Deployment requirement:** The tunnel client, its credentials, and ChatGPT connector provisioning are external prerequisites. Cloning BeeMCP does not automatically provide tunnel access or a connected ChatGPT app.
 
@@ -158,19 +158,44 @@ Git worktrees are discovered automatically. BeeMCP verifies the exact repository
 
 GitHub access requires a fine-grained token with read-only permissions for the selected repositories. Keep credentials in `.env`, never in source control.
 
+For bounded read-only GitHub context, provide an issue or pull request URL from an
+allowlisted repository in the review prompt.
+
+```text
+FULL_APPROVED_ISSUE=https://github.com/my-org/myproject/issues/123
+CURRENT_PR_OR_NONE=https://github.com/my-org/myproject/pull/456
+```
+
 ## MCP Tools
 
-BeeMCP exposes **15 tools** across five areas.
+BeeMCP exposes **16 tools** across five areas.
 
 | Area              | Tools                                                                                                    |
 | ----------------- | -------------------------------------------------------------------------------------------------------- |
 | Projects          | `list_projects`, `list_worktrees`, `get_project_context`                                                 |
 | Review            | `get_review_manifest`, `get_review_bundle_page`, `get_review_sources_page`, `get_review_bundle`          |
-| Files & artifacts | `read_project_file`, `search_project`, `read_local_artifact`, `read_local_visual`, `read_project_visual` |
+| Files & artifacts | `read_project_file`, `search_project`, `read_local_artifact`, `read_local_visual`, `read_project_visual`, `inspect_backup_archive` |
 | GitHub            | `get_github_context`                                                                                     |
 | Testing           | `start_test_suite`, `get_test_result`                                                                    |
 
 `get_review_bundle` is a bounded compatibility API. Full reviews should use the paginated review tools.
+
+### Backup Verification
+
+`inspect_backup_archive(path, expected_sha256=None, required_paths=None)` checks an absolute
+`.tar.gz` path under a root enabled in `backup_inspection` in `config/projects.yml`. The
+approved roots are `/tmp` and `/home/bee/Backups/bs22`. Enablement, roots, compressed and
+decompressed byte limits, TAR header count, and inspection time all have dedicated settings.
+
+The tool returns size, SHA-256, TAR and GZIP integrity, aggregate counts, and optional
+coverage checks. Request up to 64 exact archive-relative member paths.
+`required_paths_present` returns booleans in the same order. A link counts as present
+at its own name. Coverage checks never resolve link targets. The tool returns metadata
+only and performs all checks without extraction.
+
+`PASS` means integrity and all supplied checks succeeded. `FAIL` identifies a failed check,
+unsafe or unavailable archive, or invalid request. `INCOMPLETE` means a limit was reached
+or the archive changed during inspection. Unavailable or unverified fields are null.
 
 ### Example: Code Review
 
@@ -255,7 +280,7 @@ After changing the MCP tool schema:
 2. Verify the server using `./start.sh doctor`.
 3. Refresh the BeeMCP connector's actions/tools in ChatGPT, or reconnect if refreshing is unavailable.
 4. Start a new chat.
-5. Confirm that `start_test_suite` and `get_test_result` are available.
+5. Confirm that the updated actions include `inspect_backup_archive`.
 
 `doctor` validates the local MCP server and tool contract. It cannot verify that ChatGPT has refreshed its cached connector schema.
 
@@ -314,6 +339,7 @@ beemcp/
 ├── ops/systemd/
 ├── scripts/
 ├── tests/
+├── backup_archive.py
 ├── server.py
 ├── mcp_contract.py
 ├── test_runner.py

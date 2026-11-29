@@ -3,12 +3,14 @@ from __future__ import annotations
 import asyncio
 import base64
 import codecs
+import gzip
 import hashlib
 import io
 import json
 import os
 import socket
 import stat
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
@@ -614,7 +616,7 @@ class LocalArtifactTests(unittest.TestCase):
             self.assertEqual(
                 {tool.name for tool in tools}, set(self.mod.EXPECTED_TOOLS)
             )
-            self.assertEqual(len(tools), 15)
+            self.assertEqual(len(tools), 16)
             tool = next(tool for tool in tools if tool.name == "read_local_artifact")
             self.assertEqual(tool.inputSchema["required"], ["path"])
             self.assertEqual(
@@ -633,5 +635,311 @@ class LocalArtifactTests(unittest.TestCase):
                 "read_local_artifact", {"path": str(path)}
             )
             self.assertIn("report", str(result))
+
+        asyncio.run(check())
+
+
+class BackupInspectionTests(unittest.TestCase):
+    _init_repo = fixtures.ReadOnlyToolsTests._init_repo
+    _make_project_yml = fixtures.ReadOnlyToolsTests._make_project_yml
+    _import_server = fixtures.ReadOnlyToolsTests._import_server
+    write = LocalArtifactTests.write
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="beemcp-backups-", dir="/tmp")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        repo = self._init_repo("repo")
+        self.config = self._make_project_yml(
+            f"  artifacts:\n    source: {repo}\n    base_branch: main\n"
+            "    context_modes:\n      A:\n        files: []\n"
+        )
+        self.mod = self._import_server(
+            self.config + "local_artifacts: {enabled: true, root: /tmp}\n"
+            "backup_inspection: {enabled: true, roots: [/tmp]}\n"
+        )
+
+    def archive(self, *entries, archive_format=tarfile.PAX_FORMAT):
+        path = self.root / "backup.tar.gz"
+        with tarfile.open(path, "w:gz", format=archive_format) as archive:
+            for name, kind, data in entries:
+                member = tarfile.TarInfo(name)
+                member.type = kind
+                if member.isreg():
+                    member.size = len(data)
+                    archive.addfile(member, io.BytesIO(data))
+                else:
+                    member.linkname = data
+                    archive.addfile(member)
+        return path
+
+    def inspect(self, path, expected=None, required=None):
+        return self.mod.inspect_backup_archive(str(path), expected, required)
+
+    def test_valid_archive_and_coverage(self):
+        path = self.archive(
+            ("./repo/", tarfile.DIRTYPE, ""),
+            ("./repo/.env", tarfile.REGTYPE, b"backup-credential-value"),
+            ("repo/private-filename.py", tarfile.REGTYPE, b"private source"),
+        )
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        result = self.inspect(path, digest.upper(), ["repo", "./repo/.env"])
+        self.assertEqual(result["status"], "PASS")
+        for key in (
+            "archive_exists",
+            "readable",
+            "sha256_matches",
+            "tar_integrity",
+            "gzip_integrity",
+        ):
+            self.assertIs(result[key], True, key)
+        self.assertEqual(result["sha256"], digest)
+        self.assertEqual(result["size_bytes"], path.stat().st_size)
+        self.assertEqual(result["regular_files"], 2)
+        self.assertEqual(result["directories"], 1)
+        self.assertEqual(result["links"], 0)
+        self.assertEqual(result["uncompressed_file_bytes"], 37)
+        self.assertEqual(result["required_paths_present"], [True, True])
+        for private in (
+            "private-filename",
+            "private source",
+            "backup-credential-value",
+            ".env",
+        ):
+            self.assertNotIn(private, json.dumps(result))
+        mismatch = self.inspect(path, "0" * 64)
+        self.assertEqual(mismatch["status"], "FAIL")
+        self.assertEqual(mismatch["sha256"], digest)
+        self.assertIs(mismatch["sha256_matches"], False)
+        missing = self.inspect(path, required=["repo", "repo/missing"])
+        self.assertEqual(missing["status"], "FAIL")
+        self.assertEqual(missing["required_paths_present"], [True, False])
+        self.assertIsNone(missing["sha256_matches"])
+        self.assertTrue(missing["gzip_integrity"])
+
+    def test_gzip_integrity_checks_crc_size_and_truncation(self):
+        path = self.archive(("repo/file", tarfile.REGTYPE, b"payload"))
+        original = path.read_bytes()
+        for data in (
+            b"",
+            b"not gzip",
+            original[:-1],
+            original[:-8] + bytes([original[-8] ^ 1]) + original[-7:],
+            original[:-4] + bytes([original[-4] ^ 1]) + original[-3:],
+            original + gzip.compress(b"")[:-2],
+        ):
+            with self.subTest(data_length=len(data)):
+                path.write_bytes(data)
+                result = self.inspect(path)
+                self.assertEqual(result["status"], "FAIL")
+                self.assertIs(result["gzip_integrity"], False)
+                self.assertEqual(result["sha256"], hashlib.sha256(data).hexdigest())
+
+    def test_tar_integrity_requires_payload_two_end_blocks_and_zero_padding(self):
+        path = self.archive(("repo/file", tarfile.REGTYPE, b"payload"))
+        original = gzip.decompress(path.read_bytes())
+        for data in (
+            original[:516],  # Member payload truncated.
+            original[:1536],  # Only the first end block remains.
+            original[:2048] + b"unexpected" + original[2058:],
+            b"x" + original[1:],  # Header checksum mismatch.
+            original[:519] + b"x" + original[520:],  # Nonzero member padding.
+            original[:-1],  # Partial block after the end marker.
+        ):
+            path.write_bytes(gzip.compress(data))
+            result = self.inspect(path)
+            with self.subTest(reason=result["reason"], length=len(data)):
+                self.assertEqual(result["status"], "FAIL")
+                self.assertFalse(result["tar_integrity"])
+                self.assertTrue(result["gzip_integrity"])
+
+    def test_unsafe_tar_members_and_link_targets(self):
+        for name, kind, data in (
+            ("/absolute", tarfile.REGTYPE, b""),
+            ("repo/../outside", tarfile.REGTYPE, b""),
+            ("C:/absolute", tarfile.DIRTYPE, ""),
+            ("repo/..\\outside", tarfile.REGTYPE, b""),
+            ("repo/link", tarfile.SYMTYPE, "../../outside"),
+            ("repo/link", tarfile.LNKTYPE, "/absolute"),
+            ("repo/fifo", tarfile.FIFOTYPE, ""),
+            ("repo/" + "a" * 110 + "/../outside", tarfile.REGTYPE, b""),
+        ):
+            with self.subTest(kind=kind, name=name):
+                result = self.inspect(self.archive((name, kind, data)))
+                self.assertEqual(result["status"], "FAIL")
+                self.assertFalse(result["tar_integrity"])
+                self.assertNotIn(name, result["reason"])
+
+    def test_link_members_are_counted_without_resolving_targets(self):
+        for archive_format in (tarfile.PAX_FORMAT, tarfile.GNU_FORMAT):
+            with self.subTest(archive_format=archive_format):
+                long_name = "repo/" + "a" * 120
+                path = self.archive(
+                    (long_name, tarfile.REGTYPE, b"data"),
+                    ("repo/sym", tarfile.SYMTYPE, "missing"),
+                    ("repo/hard", tarfile.LNKTYPE, long_name),
+                    archive_format=archive_format,
+                )
+                result = self.inspect(
+                    path, required=["repo/sym", "repo/hard", long_name, "repo/missing"]
+                )
+                self.assertEqual(result["status"], "FAIL")
+                self.assertEqual(
+                    result["required_paths_present"], [True, True, True, False]
+                )
+                self.assertEqual(result["links"], 2)
+                self.assertEqual(result["regular_files"], 1)
+                self.assertEqual(result["uncompressed_file_bytes"], 4)
+
+    def test_limits_and_archive_changes_make_inspection_incomplete(self):
+        path = self.archive(
+            ("repo/first", tarfile.REGTYPE, b""),
+            ("repo/second", tarfile.REGTYPE, bytes(2**20)),
+        )
+        settings = self.mod.CONFIG["backup_inspection"]
+        for key, limit, reason in (
+            (
+                "max_archive_bytes",
+                path.stat().st_size - 1,
+                "compressed archive byte limit exceeded",
+            ),
+            ("max_decompressed_bytes", 4096, "decompressed byte limit exceeded"),
+            ("max_members", 1, "TAR member limit exceeded"),
+        ):
+            with self.subTest(key=key), patch.dict(settings, {key: limit}):
+                result = self.inspect(path)
+                self.assertEqual(result["status"], "INCOMPLETE")
+                self.assertEqual(result["reason"], reason)
+                self.assertIsNone(result["required_paths_present"])
+        with patch.object(self.mod.time, "monotonic", side_effect=[0, 31]):
+            result = self.inspect(path)
+        self.assertEqual(result["status"], "INCOMPLETE")
+        self.assertEqual(result["reason"], "inspection time limit exceeded")
+
+        inspect_stream = self.mod.inspect_stream
+
+        def change_archive_after_inspection(*args):
+            inspect_stream(*args)
+            with path.open("ab") as stream:
+                stream.write(b"x")
+
+        with patch.object(
+            self.mod, "inspect_stream", side_effect=change_archive_after_inspection
+        ):
+            result = self.inspect(path)
+        self.assertEqual(result["status"], "INCOMPLETE")
+        self.assertEqual(result["reason"], "archive changed during inspection")
+        self.assertIsNone(result["sha256"])
+
+    def test_backup_access_rejects_disallowed_paths_and_file_types(self):
+        archive = self.archive()
+        path_link = self.root / "symlink.tar.gz"
+        path_link.symlink_to(archive)
+        dir_link = self.root / "linked-dir"
+        dir_link.symlink_to(self.root, target_is_directory=True)
+        directory = self.root / "directory.tar.gz"
+        directory.mkdir()
+        fifo = self.root / "fifo.tar.gz"
+        os.mkfifo(fifo)
+        git_archive = self.write("repo/.git/archive.tar.gz", archive.read_bytes())
+        checkout_archive = self.write("repo/archive.tar.gz", archive.read_bytes())
+        hardlink = self.root / "hardlink.tar.gz"
+        hardlink.hardlink_to(archive)
+        try:
+            self.assertEqual(self.inspect(hardlink)["status"], "FAIL")
+            self.assertEqual(self.inspect(archive)["status"], "FAIL")
+        finally:
+            hardlink.unlink()
+        for path in (
+            path_link,
+            dir_link / archive.name,
+            directory,
+            fifo,
+            git_archive,
+            checkout_archive,
+            self.root / ".." / archive.name,
+            "/home/bee/anything.tar.gz",
+            "/home/bee/Backups/bs22/disabled-root.tar.gz",
+            "/etc/anything.tar.gz",
+            self.write("credentials/backup.tar.gz"),
+            self.write("backup.zip"),
+        ):
+            with self.subTest(path=path):
+                result = self.inspect(path)
+                self.assertEqual(result["status"], "FAIL")
+                self.assertFalse(result["readable"])
+                self.assertIsNone(result["sha256"])
+        self.assertIs(
+            self.inspect(self.root / "missing.tar.gz")["archive_exists"], False
+        )
+        with self.assertRaisesRegex(ValueError, "path is not allowed"):
+            self.mod.read_local_artifact(str(archive))
+
+    def test_disabled_backup_inspection_and_invalid_settings(self):
+        path = self.archive()
+        for section in ("", "backup_inspection: {enabled: false}\n"):
+            module = self._import_server(self.config + section)
+            with patch.object(
+                module, "_open_local_artifact", side_effect=AssertionError("open")
+            ):
+                result = module.inspect_backup_archive(str(path))
+            self.assertEqual(result["status"], "FAIL")
+            self.assertIn("disabled", result["reason"])
+        for section in (
+            "{enabled: true, roots: [/home/bee]}",
+            "{enabled: true, roots: []}",
+            "{enabled: true, roots: [/tmp], timeout_seconds: true}",
+            "{enabled: true, roots: [/tmp], max_members: 0}",
+        ):
+            with (
+                self.subTest(section=section),
+                self.assertRaisesRegex(RuntimeError, "backup_inspection"),
+            ):
+                self._import_server(self.config + f"backup_inspection: {section}\n")
+
+    def test_mcp_backup_schema_and_read_only_call(self):
+        path = self.archive(
+            ("repo/payload", tarfile.REGTYPE, b"sensitive-backup-payload")
+        )
+        real_open = os.open
+
+        def read_only_open(name, flags, *args, **kwargs):
+            self.assertEqual(flags & os.O_ACCMODE, os.O_RDONLY)
+            self.assertFalse(flags & (os.O_CREAT | os.O_TRUNC))
+            return real_open(name, flags, *args, **kwargs)
+
+        async def check():
+            tools = await self.mod.mcp.list_tools()
+            tool = next(tool for tool in tools if tool.name == "inspect_backup_archive")
+            self.assertEqual(tool.inputSchema["required"], ["path"])
+            self.assertEqual(
+                set(tool.inputSchema["properties"]),
+                {"path", "expected_sha256", "required_paths"},
+            )
+            self.assertTrue(tool.annotations.readOnlyHint)
+            self.assertTrue(tool.annotations.idempotentHint)
+            self.assertFalse(tool.annotations.destructiveHint)
+            self.assertFalse(tool.annotations.openWorldHint)
+            with (
+                patch.object(self.mod.os, "open", side_effect=read_only_open),
+                patch.object(
+                    self.mod.subprocess, "run", side_effect=AssertionError("subprocess")
+                ),
+                patch.object(
+                    tarfile.TarFile, "extract", side_effect=AssertionError("extract")
+                ),
+                patch.object(
+                    tarfile.TarFile,
+                    "extractfile",
+                    side_effect=AssertionError("extractfile"),
+                ),
+            ):
+                response = await self.mod.mcp.call_tool(
+                    "inspect_backup_archive",
+                    {"path": str(path), "required_paths": ["repo/payload"]},
+                )
+            self.assertIn("PASS", str(response))
+            self.assertNotIn("repo/payload", str(response))
+            self.assertNotIn("sensitive-backup-payload", str(response))
 
         asyncio.run(check())

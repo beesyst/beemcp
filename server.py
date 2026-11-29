@@ -29,6 +29,14 @@ from mcp.server.fastmcp import FastMCP
 from mcp.types import ImageContent, TextContent, ToolAnnotations
 from starlette.responses import JSONResponse, PlainTextResponse
 
+from backup_archive import (
+    BACKUP_LIMITS,
+    InspectionLimit,
+    InvalidTar,
+    inspect_stream,
+    relative_archive_path,
+    validate_backup_config,
+)
 from mcp_contract import (
     EXPECTED_TOOLS,
     TOOL_CONTRACT_VERSION,
@@ -198,6 +206,8 @@ def load_config() -> dict[str, Any]:
         raise RuntimeError("projects.yml must be a mapping")
     if "local_artifacts" in raw:
         _validate_local_artifacts(raw["local_artifacts"])
+    if "backup_inspection" in raw:
+        validate_backup_config(raw["backup_inspection"])
 
     limits = raw.get("limits")
     if not isinstance(limits, dict):
@@ -438,6 +448,8 @@ mcp = BeeMCP(
         "checked through paginated diff)\n"
         "- read_local_artifact: read an absolute allowlisted /tmp text artifact; "
         "continue with next_line and next_column until both are null\n"
+        "- inspect_backup_archive: verify a configured local TAR/GZIP backup and "
+        "check the presence of supplied member paths using metadata only\n"
         "- read_local_visual: read a validated PNG, JPEG, or WEBP in /tmp "
         "as native image content\n"
         "- read_project_visual: return a validated image, SVG, PDF page/crop, or supported "
@@ -2505,10 +2517,7 @@ def read_project_file(
     return {"target": target, **chunk}
 
 
-def _local_artifact_path(path: str, extensions: Collection[str]) -> tuple[Path, Path]:
-    settings = CONFIG.get("local_artifacts", {})
-    if not settings.get("enabled", False):
-        raise ValueError("Local artifact access is disabled")
+def _absolute_local_path(path: str) -> Path:
     if (
         not isinstance(path, str)
         or len(path) > 4096
@@ -2518,60 +2527,81 @@ def _local_artifact_path(path: str, extensions: Collection[str]) -> tuple[Path, 
         or any(part.startswith(".") for part in path.split("/") if part)
     ):
         raise ValueError("Invalid local artifact path")
-    root = Path(settings["root"])
-    try:
-        relative = Path(path).relative_to(root)
-    except ValueError:
-        raise ValueError("Local artifact path is not allowed") from None
-    parts = relative.parts
+    return Path(path)
+
+
+def _validate_local_relative_path(relative: Path) -> None:
     if (
-        not parts
-        or relative.suffix.lower() not in extensions
+        not relative.parts
         or any(
             part.startswith(".")
             or _is_denied(part)
             or re.search(
                 r"credential|secret|private[._-]?key|^id_(rsa|ed25519|ecdsa|dsa)",
                 part,
-                re.I,
+                re.IGNORECASE,
             )
-            for part in parts
+            for part in relative.parts
         )
         or _is_denied(relative.as_posix())
     ):
         raise ValueError("Local artifact path is not allowed")
+
+
+def _local_artifact_path(path: str, extensions: Collection[str]) -> tuple[Path, Path]:
+    settings = CONFIG.get("local_artifacts", {})
+    if not settings.get("enabled", False):
+        raise ValueError("Local artifact access is disabled")
+    local_path = _absolute_local_path(path)
+    root = Path(settings["root"])
+    try:
+        relative = local_path.relative_to(root)
+    except ValueError:
+        raise ValueError("Local artifact path is not allowed") from None
+    _validate_local_relative_path(relative)
+    if relative.suffix.lower() not in extensions:
+        raise ValueError("Local artifact path is not allowed")
     return root, relative
+
+
+def _require_outside_git(directory_fd: int) -> None:
+    try:
+        os.stat(".git", dir_fd=directory_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return
+    raise ValueError("Git project path is not allowed")
 
 
 @contextmanager
 def _open_local_artifact(
     root: Path, relative: Path, *, outside_git: bool = False
 ) -> Generator[tuple[io.BufferedReader, os.stat_result]]:
-    # Walk from /tmp with no-follow directory descriptors. Never resolve and then
+    # Walk from / with no-follow directory descriptors. Never resolve and then
     # reopen a pathname: concurrent symlink replacement cannot redirect this read.
     directory_fd = None
     file_fd = None
     parts = relative.parts
     try:
         owner_uid = os.geteuid()
-        directory_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        directory_fd = os.open(root.anchor, directory_flags)
+        for part in root.parts[1:]:
+            next_fd = os.open(part, directory_flags, dir_fd=directory_fd)
+            os.close(directory_fd)
+            directory_fd = next_fd
+        if root != Path("/tmp"):
+            if os.fstat(directory_fd).st_uid != owner_uid:
+                raise ValueError("directory owner is not allowed")
+            if outside_git:
+                _require_outside_git(directory_fd)
         for part in parts[:-1]:
-            next_fd = os.open(
-                part,
-                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
-                dir_fd=directory_fd,
-            )
+            next_fd = os.open(part, directory_flags, dir_fd=directory_fd)
             os.close(directory_fd)
             directory_fd = next_fd
             if os.fstat(directory_fd).st_uid != owner_uid:
                 raise ValueError("directory owner is not allowed")
             if outside_git:
-                try:
-                    os.stat(".git", dir_fd=directory_fd, follow_symlinks=False)
-                except FileNotFoundError:
-                    pass
-                else:
-                    raise ValueError("Git project path is not allowed")
+                _require_outside_git(directory_fd)
         file_fd = os.open(
             parts[-1],
             os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
@@ -2583,7 +2613,7 @@ def _open_local_artifact(
         if file_stat.st_uid != owner_uid:
             raise ValueError("file owner is not allowed")
         if outside_git and file_stat.st_nlink != 1:
-            raise ValueError("Hard-linked visual files are not allowed")
+            raise ValueError("Hard-linked files are not allowed")
         with os.fdopen(file_fd, "rb") as binary_stream:
             file_fd = None  # ownership transferred to the stream
             yield binary_stream, file_stat
@@ -2592,6 +2622,101 @@ def _open_local_artifact(
             os.close(directory_fd)
         if file_fd is not None:
             os.close(file_fd)
+
+
+@mcp.tool(annotations=READ_ONLY_TOOL_ANNOTATIONS)
+def inspect_backup_archive(
+    path: str,
+    expected_sha256: str | None = None,
+    required_paths: list[str] | None = None,
+) -> dict[str, Any]:
+    """Verify a local .tar.gz backup. Coverage booleans follow the supplied path order."""
+    settings = CONFIG.get("backup_inspection", {})
+    result = {
+        "status": "FAIL",
+        "reason": "backup inspection is disabled",
+        "archive_exists": None,
+        "readable": False,
+        "size_bytes": None,
+        "sha256": None,
+        "sha256_matches": None,
+        "tar_integrity": None,
+        "gzip_integrity": None,
+        "regular_files": None,
+        "directories": None,
+        "links": None,
+        "uncompressed_file_bytes": None,
+        "required_paths_present": None,
+    }
+    if not settings.get("enabled", False):
+        return result
+    if expected_sha256 is not None and (
+        not isinstance(expected_sha256, str)
+        or not re.fullmatch(r"[0-9a-fA-F]{64}", expected_sha256)
+    ):
+        return {
+            **result,
+            "reason": "expected_sha256 must be a 64-digit hexadecimal digest",
+        }
+    if required_paths is None:
+        required_paths = []
+    if not isinstance(required_paths, list) or len(required_paths) > 64:
+        return {**result, "reason": "required_paths must be a list of at most 64 paths"}
+    try:
+        required = []
+        for name in required_paths:
+            if not isinstance(name, str) or not 1 <= len(name) <= 4096:
+                raise InvalidTar
+            required.append(relative_archive_path(name))
+    except InvalidTar:
+        return {
+            **result,
+            "reason": "required_paths contains an invalid archive-relative path",
+        }
+
+    try:
+        local_path = _absolute_local_path(path)
+        roots = [Path(root) for root in settings["roots"]]
+        root = next(root for root in roots if local_path.is_relative_to(root))
+        relative = local_path.relative_to(root)
+        _validate_local_relative_path(relative)
+    except ValueError, StopIteration:
+        return {**result, "reason": "backup path is not allowed"}
+    if not relative.name.lower().endswith(".tar.gz"):
+        return {**result, "reason": "unsupported backup format; expected .tar.gz"}
+
+    limits = {key: settings.get(key, default) for key, default in BACKUP_LIMITS.items()}
+    deadline = time.monotonic() + limits["timeout_seconds"]
+    try:
+        with _open_local_artifact(root, relative, outside_git=True) as (stream, info):
+            result.update(archive_exists=True, readable=True, size_bytes=info.st_size)
+            inspected = result.copy()
+            inspect_stream(
+                stream,
+                info.st_size,
+                limits,
+                deadline,
+                expected_sha256.lower() if expected_sha256 is not None else None,
+                required,
+                inspected,
+            )
+            after = os.fstat(stream.fileno())
+            if (after.st_size, after.st_mtime_ns, after.st_ctime_ns) != (
+                info.st_size,
+                info.st_mtime_ns,
+                info.st_ctime_ns,
+            ) or after.st_nlink != 1:
+                raise InspectionLimit("archive changed during inspection")
+            if time.monotonic() >= deadline:
+                raise InspectionLimit("inspection time limit exceeded")
+            return inspected
+    except FileNotFoundError:
+        result.update(archive_exists=False, reason="backup archive does not exist")
+    except OSError, ValueError:
+        result["reason"] = "backup archive is unavailable or unsafe"
+    except InspectionLimit as exc:
+        result.update(status="INCOMPLETE", reason=str(exc))
+    return result
 
 
 @mcp.tool(annotations=READ_ONLY_TOOL_ANNOTATIONS)

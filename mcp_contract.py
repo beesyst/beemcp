@@ -13,6 +13,7 @@ EXPECTED_TOOLS = (
     "get_review_bundle",
     "read_project_file",
     "read_local_artifact",
+    "inspect_backup_archive",
     "read_local_visual",
     "read_project_visual",
     "search_project",
@@ -21,7 +22,7 @@ EXPECTED_TOOLS = (
     "get_test_result",
 )
 
-TOOL_CONTRACT_VERSION = 7
+TOOL_CONTRACT_VERSION = 8
 
 
 def tool_contract_fingerprint(tool_names: Iterable[str]) -> str:
